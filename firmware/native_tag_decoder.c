@@ -44,13 +44,15 @@ typedef unsigned long uintptr_t;
 #define OFF_SKU           28
 #define OFF_BRAND         48
 #define OFF_TYPE          68
-#define OFF_COLOR         88
-#define OFF_TEMP_MIN      104
-#define OFF_TEMP_MAX      106
-#define OFF_BED_MIN       124
-#define OFF_BED_MAX       126
-#define OFF_DIAMETER      128
-#define OFF_TOTAL_G       132
+#define OFF_COLOR         88   /* 10 RGBA words, a word with alpha 0 ends the list */
+/* Read by the GET_FILAMENT_INFO handler at 0x0800E910 from record +392..+419,
+ * which is r5 +132..+159 */
+#define OFF_TEMP_MIN      132
+#define OFF_TEMP_MAX      134
+#define OFF_BED_MIN       152
+#define OFF_BED_MAX       154
+#define OFF_DIAMETER      156
+#define OFF_LENGTH        158  /* metres, uint16 */
 
 /* Unified decoded tag representation */
 typedef struct {
@@ -597,6 +599,56 @@ static uint32_t scan_for_hex_color(const uint8_t *buf, int len) {
     return 0;
 }
 
+static uint16_t le16(const uint8_t *p) {
+    return (uint16_t)(p[0] | (p[1] << 8));
+}
+
+/*
+ * Bambu Lab block 5, all little endian (Bambu-Research-Group RFID-Tag-Guide):
+ *   bytes 0-3  colour as RGBA
+ *   bytes 4-5  spool weight in grams
+ *   bytes 8-11 filament diameter in mm, float
+ */
+static void bambu_apply_block5(decoded_tag_t *tag, const uint8_t *b5) {
+    uint8_t r = b5[0], g = b5[1], b = b5[2], a = b5[3];
+    if ((r | g | b) != 0 || a != 0) {
+        tag->color = ((uint32_t)r << 24) | ((uint32_t)g << 16) | ((uint32_t)b << 8) | 0xFF;
+    }
+
+    uint16_t w = le16(&b5[4]);
+    if (w >= 200 && w <= 5000) tag->total_grams = w;
+
+    /* The float in 0.01 mm without floating point: 1.75 is 0x3FE00000 */
+    uint32_t bits = (uint32_t)b5[8] | ((uint32_t)b5[9] << 8) |
+                    ((uint32_t)b5[10] << 16) | ((uint32_t)b5[11] << 24);
+    int e = (int)((bits >> 23) & 0xFF) - 127;
+    if (!(bits >> 31) && e >= 0 && e <= 1) {
+        uint32_t m = (bits & 0x7FFFFF) | 0x800000;
+        uint32_t d = (m * 100 + (1u << (22 - e))) >> (23 - e);
+        if (d >= 100 && d <= 300) tag->diameter = (uint16_t)d;
+    }
+}
+
+/*
+ * Bambu Lab block 6, all uint16 little endian:
+ *   bytes 6-7   bed temperature
+ *   bytes 8-9   maximum hotend temperature
+ *   bytes 10-11 minimum hotend temperature
+ */
+static void bambu_apply_block6(decoded_tag_t *tag, const uint8_t *b6) {
+    uint16_t bed = le16(&b6[6]);
+    uint16_t tmax = le16(&b6[8]);
+    uint16_t tmin = le16(&b6[10]);
+    if (tmin >= 150 && tmin <= 350 && tmax >= tmin && tmax <= 350) {
+        tag->temp_min = tmin;
+        tag->temp_max = tmax;
+    }
+    if (bed >= 20 && bed <= 150) {
+        tag->bed_min = bed;
+        tag->bed_max = bed;
+    }
+}
+
 /*
  * Decode Bambu Lab MIFARE Classic Tag
  * Reads UID/BCC, executes on-chip HMAC-SHA256 KDF for Sector 1 Key A,
@@ -696,37 +748,13 @@ static int decode_bambu_classic(decoded_tag_t *tag, const uint8_t *uid, void *re
         }
 
         if (rc522_read_block(readerObj, 5, block5)) {
-            uint8_t r = block5[2];
-            uint8_t g = block5[3];
-            uint8_t b = block5[4];
-            uint8_t a = block5[5];
-            if ((r | g | b) != 0 || a != 0) {
-                tag->color = ((uint32_t)r << 24) | ((uint32_t)g << 16) | ((uint32_t)b << 8) | 0xFF;
-            }
+            bambu_apply_block5(tag, block5);
+        }
 
-            uint16_t w = ((uint16_t)block5[0] << 8) | block5[1];
-            if (w < 200 || w > 5000) w = ((uint16_t)block5[1] << 8) | block5[0];
-            if (w >= 200 && w <= 5000) tag->total_grams = w;
-
-            uint16_t diam = ((uint16_t)block5[6] << 8) | block5[7];
-            if (diam < 100 || diam > 300) diam = ((uint16_t)block5[7] << 8) | block5[6];
-            if (diam >= 100 && diam <= 300) tag->diameter = diam;
-
-            uint16_t tmin = ((uint16_t)block5[8] << 8) | block5[9];
-            if (tmin < 150 || tmin > 350) tmin = ((uint16_t)block5[9] << 8) | block5[8];
-            if (tmin >= 150 && tmin <= 350) tag->temp_min = tmin;
-
-            uint16_t tmax = ((uint16_t)block5[10] << 8) | block5[11];
-            if (tmax < 150 || tmax > 350) tmax = ((uint16_t)block5[11] << 8) | block5[10];
-            if (tmax >= 150 && tmax <= 350) tag->temp_max = tmax;
-
-            uint16_t bmin = ((uint16_t)block5[12] << 8) | block5[13];
-            if (bmin < 20 || bmin > 150) bmin = ((uint16_t)block5[13] << 8) | block5[12];
-            if (bmin >= 20 && bmin <= 150) tag->bed_min = bmin;
-
-            uint16_t bmax = ((uint16_t)block5[14] << 8) | block5[15];
-            if (bmax < 20 || bmax > 150) bmax = ((uint16_t)block5[15] << 8) | block5[14];
-            if (bmax >= 20 && bmax <= 150) tag->bed_max = bmax;
+        /* Block 6 is in sector 1 as well, so the same authentication covers it */
+        uint8_t block6[16];
+        if (rc522_read_block(readerObj, 6, block6)) {
+            bambu_apply_block6(tag, block6);
         }
 
         rc522_auth_stop(readerObj);
@@ -1032,7 +1060,8 @@ int decode_native_tag(uint8_t *slot_record, const uint8_t *page_buf, int bytes_r
             *(uint16_t *)&slot_record[OFF_BED_MIN] = tag.bed_min;
             *(uint16_t *)&slot_record[OFF_BED_MAX] = tag.bed_max;
             *(uint16_t *)&slot_record[OFF_DIAMETER] = tag.diameter;
-            *(uint32_t *)&slot_record[OFF_TOTAL_G] = tag.total_grams;
+            *(uint16_t *)&slot_record[OFF_LENGTH] = 0;
+            *(uint32_t *)&slot_record[OFF_COLOR + 4] = 0;
             return 1;
         }
         return -1;
@@ -1054,7 +1083,8 @@ int decode_native_tag(uint8_t *slot_record, const uint8_t *page_buf, int bytes_r
     *(uint16_t *)&slot_record[OFF_BED_MIN] = tag.bed_min;
     *(uint16_t *)&slot_record[OFF_BED_MAX] = tag.bed_max;
     *(uint16_t *)&slot_record[OFF_DIAMETER] = tag.diameter;
-    *(uint32_t *)&slot_record[OFF_TOTAL_G] = tag.total_grams;
+    *(uint16_t *)&slot_record[OFF_LENGTH] = 0;
+    *(uint32_t *)&slot_record[OFF_COLOR + 4] = 0;
     return 1;
 }
 
