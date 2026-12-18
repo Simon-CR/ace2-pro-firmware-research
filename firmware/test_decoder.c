@@ -162,6 +162,44 @@ int main() {
     printf("[PASS] Test 8: CMD 68 Sentinel 7-byte UID verified (SKU=%s, Version=0x%04X)\n",
            (char *)(resp + 8), *(uint32_t *)(resp + 4));
 
-    printf("\n>>> ALL 8 TAG DECODER SUITES PASSED VERIFICATION <<<\n");
+    /* Test 9: Bambu Lab blocks 5 and 6. Red PLA Basic, 1000 g, 1.75 mm */
+    decoded_tag_t bt;
+    memset(&bt, 0, sizeof(bt));
+    const uint8_t b5[16] = {0xC1, 0x2E, 0x1F, 0xFF, 0xE8, 0x03, 0x00, 0x00,
+                            0x00, 0x00, 0xE0, 0x3F, 0x00, 0x00, 0x00, 0x00};
+    const uint8_t b6[16] = {0x37, 0x00, 0x08, 0x00, 0x01, 0x00, 0x37, 0x00,
+                            0xE6, 0x00, 0xBE, 0x00, 0x00, 0x00, 0x00, 0x00};
+    bambu_apply_block5(&bt, b5);
+    bambu_apply_block6(&bt, b6);
+    assert(bt.color == 0xC12E1FFF);
+    assert(bt.total_grams == 1000);
+    assert(bt.diameter == 175);
+    assert(bt.temp_min == 190 && bt.temp_max == 230);
+    assert(bt.bed_min == 55 && bt.bed_max == 55);
+    /* 2.85 mm is 0x40366666 */
+    const uint8_t b5w[16] = {0xFF, 0xFF, 0xFF, 0xFF, 0xE8, 0x03, 0, 0,
+                             0x66, 0x66, 0x36, 0x40, 0, 0, 0, 0};
+    bambu_apply_block5(&bt, b5w);
+    assert(bt.color == 0xFFFFFFFF && bt.diameter == 285);
+    printf("[PASS] Test 9: Bambu Lab blocks 5 and 6 (color=%08X, %u g, %u, %u-%uC, bed %uC)\n",
+           bt.color, bt.total_grams, bt.diameter, bt.temp_min, bt.temp_max, bt.bed_min);
+
+    /* Test 10: record offsets match what the stock GET_FILAMENT_INFO handler
+     * (0x0800E910) reads, 260 bytes after the record base */
+    assert(OFF_VERSION + 260 == 286 && OFF_SKU + 260 == 288);
+    assert(OFF_TYPE + 260 == 328 && OFF_COLOR + 260 == 348);
+    assert(OFF_TEMP_MIN + 260 == 392 && OFF_TEMP_MAX + 260 == 394);
+    assert(OFF_BED_MIN + 260 == 412 && OFF_BED_MAX + 260 == 414);
+    assert(OFF_DIAMETER + 260 == 416 && OFF_LENGTH + 260 == 418);
+    memset(slot, 0xAA, sizeof(slot));
+    memset(page_buf, 0, sizeof(page_buf));
+    memcpy(page_buf, openspool_payload, strlen(openspool_payload));
+    assert(decode_native_tag(slot, page_buf, strlen(openspool_payload), NULL) == 1);
+    assert(*(uint16_t *)&slot[OFF_TEMP_MIN] == 205 && *(uint16_t *)&slot[OFF_TEMP_MAX] == 225);
+    assert(*(uint16_t *)&slot[OFF_BED_MIN] == 50 && *(uint16_t *)&slot[OFF_BED_MAX] == 60);
+    assert(*(uint32_t *)&slot[OFF_COLOR + 4] == 0);
+    printf("[PASS] Test 10: record offsets match the stock handler\n");
+
+    printf("\n>>> ALL 10 TAG DECODER SUITES PASSED VERIFICATION <<<\n");
     return 0;
 }
